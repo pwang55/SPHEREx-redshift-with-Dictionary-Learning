@@ -11,6 +11,7 @@ import h5py
 from scipy.ndimage import gaussian_filter1d, median_filter
 from . import functions as func
 import multiprocessing as mp
+import copy
 
 c = 3e18
 
@@ -323,6 +324,7 @@ class Dictionary:
                  lamb_rest_start=0.2,
                  lamb_rest_end=5.5,
                  lamb_rest_step=0.002,
+                 initialize_seed=42,
                  Ndict=None,
                  Ndict_sys=None,
                  alpha_train=None,
@@ -355,6 +357,7 @@ class Dictionary:
                                  lamb_rest_end=lamb_rest_end,
                                  lamb_rest_step=lamb_rest_step,
                                  lamb_sys_size=lamb_sys_size,
+                                 initialize_seed=initialize_seed,
                                  alpha_train=alpha_train)
 
         # if centering:
@@ -604,7 +607,9 @@ class Dictionary:
                         lamb_rest_step=0.002,
                         lamb_sys=None,
                         lamb_sys_size=306,
-                        alpha_train=None):
+                        initialize_seed=42,
+                        alpha_train=None,
+                        ):
 
         if lamb_rest is not None:
             self.lamb_rest = lamb_rest
@@ -625,7 +630,7 @@ class Dictionary:
 
         # Create D_rest and related stuffs
         if self.Ndict is not None and self.Ndict > 0:
-            self.D_rest = initialize_dicts(self.Ndict, lamb_rest=self.lamb_rest)
+            self.D_rest = initialize_dicts(self.Ndict, lamb_rest=self.lamb_rest, initialize_seed=initialize_seed)
             self.A_rest = np.zeros((self.Ndict, self.Ndict))
             self.B_rest = np.zeros((len(self.lamb_rest), self.Ndict))
             # if alpha_train is not None:
@@ -761,10 +766,14 @@ def initialize_dicts(Ndict, # dictionary_fluctuation_scaling=None,
                      templates_EAZY=None, 
                      num_EAZY_as_dict=0, 
                      lamb_rest=np.arange(0.2,5.5,0.002), 
-                     add_constant=False):
+                     add_constant=False,
+                     initialize_seed=42,
+                     ):
     """
     Return: D_rest
     """
+    rng = np.random.default_rng(initialize_seed)
+
     if Ndict is not None and Ndict > 0:
         D_rest_list = []
         # Load EAZY as initialized dictionary
@@ -778,7 +787,8 @@ def initialize_dicts(Ndict, # dictionary_fluctuation_scaling=None,
         # Rest of the dictionary to be randomly initialized
         for i in range(Ndict-num_EAZY_as_dict):
             # rand_dict_i = np.random.randn(len(lamb_rest))*dictionary_fluctuation_scaling[i]
-            rand_dict_i = np.random.randn(len(lamb_rest))
+            # rand_dict_i = np.random.randn(len(lamb_rest))
+            rand_dict_i = rng.standard_normal(len(lamb_rest))
             rand_dict_i += np.fabs(np.min(rand_dict_i))
             D_rest_list.append(rand_dict_i/np.linalg.norm(rand_dict_i))
         if add_constant:
@@ -1030,6 +1040,269 @@ def apply_redshift_all(D, zgrid, lamb_in, lamb_out, Ndict_noshift=0, filters=Non
         D_thisz = apply_redshift(D, zgrid[i], lamb_in, lamb_out, Ndict_noshift=Ndict_noshift, filters=filters, conv=conv)
         D_all[i] = D_thisz
     return D_all
+
+
+def learn_dicts(
+        cat=None,
+        lamb_obs=None,
+        spec_obs=None,
+        err_obs=None,
+        ztrue=None,
+        dictionary=None,
+        lamb_rest=None,
+        Ndict=None,
+        Ndict_sys=None,
+        fix_dicts_rest=0,
+        fix_dicts_sys=0,
+        lamb_rest_start=0.2,
+        lamb_rest_end=5.5,
+        lamb_rest_step=0.002,
+        alpha=0.0,
+        alpha_sig=0.0,
+        positive=True,
+        conv=False,
+        filters=None,
+        Nepoch=80,
+        AB_update_tolerance=1e-3,
+        max_AB_loops=10,
+        remove_old_ab_info=True,
+        epochs_to_keep=1,
+        scale_past_data=True,
+        initialize_dicts_seed=42,
+        train_order_seed=1,
+        return_change_rates=False,
+        make_copy=False,
+        verbose=True,
+):
+    '''
+    '''
+
+    if cat is not None:
+        lamb_obs = cat.lamb_obs
+        ztrue = cat.z
+        spec_obs = cat.spec_obs
+        err_obs = cat.spec_obs
+        Ngal = cat.Ndat
+    else:
+        Ngal = len(spec_obs)
+
+    if dictionary is None:
+        dictionary = Dictionary(
+            lamb_rest=lamb_rest,
+            lamb_sys=lamb_obs,
+            lamb_rest_start=lamb_rest_start,
+            lamb_rest_end=lamb_rest_end,
+            lamb_rest_step=lamb_rest_step,
+            lamb_sys_size=len(lamb_obs),
+            initialize_seed=initialize_dicts_seed,
+            Ndict=Ndict,
+            Ndict_sys=Ndict_sys,
+        )
+    elif make_copy:
+        dictionary = copy.deepcopy(dictionary)
+
+    lamb_rest = dictionary.lamb_rest
+
+    if dictionary.Ndict is None:
+        Ndict = 0
+        D_rest_previous = None
+    else:
+        Ndict = dictionary.Ndict
+        D_rest_previous = dictionary.D_rest.copy()
+
+    if dictionary.Ndict_sys is None:
+        Ndict_sys = 0
+        D_sys_previous = None
+    else:
+        Ndict_sys = dictionary.Ndict_sys
+        D_sys_previous = dictionary.D_sys.copy()    
+
+    if return_change_rates:
+        D_rest_change_rates = np.zeros((Ndict + Ndict_sys, Nepoch))
+
+    if remove_old_ab_info:
+        if Ndict > 0:
+            coefs_rest_history = np.zeros((Ngal, epochs_to_keep, Ndict))
+            spec_rest_history = np.zeros((Ngal, epochs_to_keep, lamb_rest.shape[0]))
+        if Ndict_sys > 0:
+            coefs_sys_history = np.zeros((Ngal, epochs_to_keep, Ndict_sys))
+            spec_sys_history = np.zeros((Ngal, epochs_to_keep, lamb_obs.shape[0]))
+        prev_igal0 = np.zeros((Ngal, epochs_to_keep), dtype=int)
+
+    rng = np.random.default_rng(train_order_seed)
+    for i_epoch in range(Nepoch):
+
+        idx_shuffle = rng.permutation(Ngal)
+
+        for i_gal0 in range(Ngal):
+            i_gal = idx_shuffle[i_gal0]
+
+            # printing information on screen
+            if verbose:
+                ndigits_training = int(np.log10(Ngal)) + 1
+                str_i_gal0_plus1 = str(i_gal0+1).zfill(ndigits_training)
+                print(f"\rTraining epochs: {i_epoch+1}/{Nepoch} ({str_i_gal0_plus1}/{Ngal} sources)", end="")
+
+            zinput = ztrue[i_gal]
+
+            if scale_past_data:
+                t_current = i_gal0 + i_epoch * Ngal + 1
+                AB_scale_factor = (t_current-1)/t_current
+                if remove_old_ab_info:
+                    if i_epoch >= epochs_to_keep:
+                        t_prev = prev_igal0[i_gal][0] + (i_epoch-epochs_to_keep)*Ngal + 1
+                        old_AB_scale_factor = (t_prev/(t_current-1))
+                    else:
+                        t_prev = 0
+                        old_AB_scale_factor = 0.0
+            else:
+                old_AB_scale_factor = 1.0
+                AB_scale_factor = 1.0                
+
+            spec_obs_i = np.ascontiguousarray(spec_obs[i_gal])
+            err_obs_i = np.ascontiguousarray(err_obs[i_gal])
+            fit_out = fit_z_model(
+                z=zinput,
+                lamb_obs=lamb_obs,
+                spec_obs=spec_obs_i,
+                err_obs=err_obs_i,
+                dictionary=dictionary,
+                alpha=alpha,
+                alpha_sig=alpha_sig,
+                positive=positive,
+                conv=conv,
+                filters=filters,
+            )
+
+            # model = fit_out['model']
+            model_sys = fit_out['model_sys']
+            # coefs_all = fit_out['coef_all']
+            coefs_rest = fit_out['coef_rest']
+            coefs_sys = fit_out['coef_sys']
+            # residual = spec_obs_i - model
+
+            if Ndict_sys > 0:
+                spec_obs_i_intrinsic = spec_obs_i - model_sys
+            else:
+                spec_obs_i_intrinsic = spec_obs_i
+
+            j_update = np.where((lamb_rest >= np.min(lamb_obs)/(1+zinput)) & (lamb_rest <= np.max(lamb_obs)/(1+zinput)))[0]     # Find overlap between this spectra in rest-frame and dictionary
+            interpolated_spec_obs = np.interp(lamb_rest[j_update], lamb_obs/(1+zinput), spec_obs_i_intrinsic)
+
+            # construct the model from best fit coefficients and dictionaries
+            if Ndict > 0:
+                model_rest = dictionary.D_rest.T @ coefs_rest
+                spec_rest = model_rest.copy()
+                spec_rest[j_update] = interpolated_spec_obs    # replace the overlapped part with interpolated observed spectra
+
+            # D_rest update block
+            if (Ndict - fix_dicts_rest) > 0:
+                if remove_old_ab_info:
+                    coefs_rest_old = coefs_rest_history[i_gal, 0].copy()
+                    spec_rest_old = spec_rest_history[i_gal, 0].copy()
+                    A_rest_old = coefs_rest_old[:,None] @ coefs_rest_old[:,None].T
+                    B_rest_old = spec_rest_old[:,None] @ coefs_rest_old[:,None].T
+                    dictionary.A_rest -= A_rest_old * old_AB_scale_factor
+                    dictionary.B_rest -= B_rest_old * old_AB_scale_factor                    
+
+                    # move igal epochs ahead by 1
+                    if epochs_to_keep > 1:
+                        coefs_rest_history[i_gal, 0:-1] = coefs_rest_history[i_gal, 1:]
+                        coefs_rest_history[i_gal, -1] = coefs_rest
+                        spec_rest_history[i_gal, 0:-1] = spec_rest_history[i_gal, 1:]
+                        spec_rest_history[i_gal, -1] = spec_rest.copy()
+                        prev_igal0[i_gal, 0:-1] = prev_igal0[i_gal, 1:]
+                        prev_igal0[i_gal, -1] = i_gal0
+                    elif epochs_to_keep == 1:
+                        coefs_rest_history[i_gal, 0] = coefs_rest.copy()
+                        spec_rest_history[i_gal, 0] = spec_rest.copy()
+                        prev_igal0[i_gal, 0] = i_gal0
+
+                dictionary.A_rest = dictionary.A_rest * AB_scale_factor + coefs_rest[:,None] @ coefs_rest[:,None].T
+                dictionary.B_rest = dictionary.B_rest * AB_scale_factor + spec_rest[:,None] @ coefs_rest[:,None].T
+
+                 # iterative over A and B matrices until converge or max_AB_loop, only for Ndicts
+                for j in range(fix_dicts_rest, Ndict):
+                    score = 1.0
+                    abi = 0
+                    while score >= AB_update_tolerance and abi < max_AB_loops:
+                        diag_Aj = np.diagonal(dictionary.A_rest)[j]
+                        if diag_Aj != 0:
+                            Dj_old = dictionary.D_rest[j].copy()
+                            uj = 1/diag_Aj * (dictionary.B_rest[:,j] - (dictionary.D_rest.T @ dictionary.A_rest[j])) + dictionary.D_rest[j]
+                            uj_norm = np.linalg.norm(uj)
+                            dictionary.D_rest[j] = uj/max(1, uj_norm)
+                            score = np.linalg.norm(dictionary.D_rest[j]-Dj_old)/np.linalg.norm(Dj_old)
+                            abi += 1
+                        else:
+                            break
+
+            # D_sys update block
+            if (Ndict_sys - fix_dicts_sys) > 0:
+                if Ndict > 0:
+                    # shift D_rest again since it has just been updated
+                    D_thiszi = apply_redshift(
+                        dictionary.D_rest, 
+                        z=zinput,
+                        lamb_in=lamb_rest, 
+                        lamb_out=lamb_obs,
+                        filters=filters,
+                        conv=conv,
+                        )
+                    model_intrinsic = D_thiszi.T @ coefs_rest
+                    spec_obs_i_sys = spec_obs_i - model_intrinsic
+                elif Ndict == 0:
+                    spec_obs_i_sys = spec_obs_i
+                    # coefs_sys_old = coefs_sys_history[i_gal, 0].copy()
+                if remove_old_ab_info:
+                    coefs_sys_old = coefs_sys_history[i_gal, 0].copy()
+                    spec_sys_old = spec_sys_history[i_gal, 0].copy()
+                    A_sys_old = coefs_sys_old[:,None] @ coefs_sys_old[:,None].T
+                    B_sys_old = spec_sys_old[:,None] @ coefs_sys_old[:,None].T
+                    dictionary.A_sys -= A_sys_old * old_AB_scale_factor
+                    dictionary.B_sys -= B_sys_old * old_AB_scale_factor
+
+                    if epochs_to_keep > 1:
+                        spec_sys_history[i_gal, 0:-1] = spec_sys_history[i_gal, 1:]
+                        spec_sys_history[i_gal, -1] = spec_obs_i_sys
+                    elif epochs_to_keep == 1:
+                        spec_sys_history[i_gal, 0] = spec_obs_i_sys
+
+                dictionary.A_sys = dictionary.A_sys * AB_scale_factor + coefs_sys[:,None] @ coefs_sys[:,None].T
+                dictionary.B_sys = dictionary.B_sys * AB_scale_factor + spec_obs_i_sys[:,None] @ coefs_sys[:,None].T
+
+                # iterate over Asys and Bsys, only for Ndict_sys
+                for j in range(fix_dicts_sys, Ndict_sys):
+                    score = 1.0
+                    abi = 0
+                    while score >= AB_update_tolerance and abi < max_AB_loops:
+                        diag_Aj = np.diagonal(dictionary.A_sys)[j]
+                        if diag_Aj != 0:
+                            Dj_old = dictionary.D_sys[j].copy()
+                            uj = 1/diag_Aj * (dictionary.B_sys[:,j] - (dictionary.D_sys.T @ dictionary.A_sys[j])) + dictionary.D_sys[j]
+                            uj_norm = np.linalg.norm(uj)
+                            dictionary.D_sys[j] = uj/max(1, uj_norm)
+                            score = np.linalg.norm(dictionary.D_sys[j]-Dj_old)/np.linalg.norm(Dj_old)
+                            abi += 1
+                        else:
+                            break
+
+        # record percentage change of all dictionaries
+        if return_change_rates:
+            if Ndict > 0:
+                D_rest_change_rates[:Ndict, i_epoch] = np.linalg.norm(dictionary.D_rest-D_rest_previous, axis=1)/np.linalg.norm(D_rest_previous, axis=1)
+                D_rest_previous = dictionary.D_rest.copy()
+            if Ndict_sys > 0:
+                D_rest_change_rates[Ndict:Ndict+Ndict_sys, i_epoch] = np.linalg.norm(dictionary.D_sys-D_sys_previous, axis=1)/np.linalg.norm(D_sys_previous, axis=1)
+                D_sys_previous = dictionary.D_sys.copy()
+
+    if verbose:
+        print("")
+    if not return_change_rates:
+        return dictionary
+        # pass
+    else:
+        return dictionary, D_rest_change_rates
 
 
 # Fit data with dictionary across the whole redshift grid
